@@ -1,0 +1,115 @@
+"""Input arbiter: let the agent's desktop input slip into the user's input gaps (Windows).
+
+The agent and the human share one pointer/keyboard pipeline on a Windows desktop. When the
+human holds a mouse button (text selection, drag) or is mid-keystroke, agent input either
+fails silently (synthetic pen / PostMessage dropped while the human owns mouse capture) or
+collides with theirs, and refused focus changes leave the taskbar stuck in "needs attention".
+
+The arbiter does NOT wait for the human to leave the PC. Before each input action it waits
+for a short quiet gap -- no physical button/key held for ``quiet_ms`` -- which
+people produce constantly between keystrokes and clicks. ``max_wait_s`` bounds the wait;
+after it the action runs anyway and the result says so.
+
+Config (``computer_use.input_arbiter`` in config.yaml): ``false`` disables it; a mapping may
+set ``enabled``, ``quiet_ms`` and ``max_wait_s``. Default: enabled on Windows only.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import sys
+import time
+from typing import Any, Callable, Optional
+
+DEFAULT_QUIET_MS = 120
+DEFAULT_MAX_WAIT_S = 8.0
+_POLL_S = 0.015
+
+# True while a mouse button or key is physically held. Mouse MOVES are deliberately ignored: the
+# user reading with a moving cursor must not stall the agent; only held buttons/keys collide.
+Probe = Callable[[], bool]
+
+
+def _windows_probe() -> Optional[Probe]:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    # Mouse buttons + every virtual key except reserved/undefined codes.
+    keys = [vk for vk in range(0x01, 0xFF) if vk not in (0x07, 0x0A, 0x0B, 0x5E)]
+
+    def probe() -> bool:
+        return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in keys)
+
+    return probe
+
+
+def settings(cfg: Optional[dict] = None) -> dict[str, Any]:
+    """Resolved arbiter settings from the ``computer_use`` config block."""
+    if cfg is None:
+        cfg = {}
+        with contextlib.suppress(Exception):
+            from tools.computer_use.cua_backend import _computer_use_cfg
+            cfg = _computer_use_cfg()
+    raw = cfg.get("input_arbiter", True) if isinstance(cfg, dict) else True
+    out = {"enabled": sys.platform == "win32", "quiet_ms": DEFAULT_QUIET_MS, "max_wait_s": DEFAULT_MAX_WAIT_S}
+    if isinstance(raw, bool):
+        out["enabled"] = out["enabled"] and raw
+    elif isinstance(raw, dict):
+        if "enabled" in raw:
+            out["enabled"] = bool(raw["enabled"])
+        with contextlib.suppress(TypeError, ValueError):
+            out["quiet_ms"] = max(0, int(raw.get("quiet_ms", out["quiet_ms"])))
+        with contextlib.suppress(TypeError, ValueError):
+            out["max_wait_s"] = max(0.0, float(raw.get("max_wait_s", out["max_wait_s"])))
+    return out
+
+
+_CACHE: dict[str, Any] = {"at": -1e9, "value": None}
+
+
+def cached_settings(ttl_s: float = 10.0, clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """``settings()`` re-read at most every ``ttl_s`` seconds (config edits apply without restart)."""
+    now = clock()
+    if _CACHE["value"] is None or now - _CACHE["at"] > ttl_s:
+        _CACHE["value"], _CACHE["at"] = settings(), now
+    return _CACHE["value"]
+
+
+def arbitrate() -> Optional[dict[str, Any]]:
+    """Run the configured wait before an input action; None when the arbiter is off."""
+    cfg = cached_settings()
+    if not cfg["enabled"]:
+        return None
+    return wait_for_user_gap(quiet_ms=cfg["quiet_ms"], max_wait_s=cfg["max_wait_s"])
+
+def wait_for_user_gap(*, quiet_ms: int = DEFAULT_QUIET_MS, max_wait_s: float = DEFAULT_MAX_WAIT_S,
+                      probe: Optional[Probe] = None, clock: Callable[[], float] = time.monotonic,
+                      sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+    """Block until no button/key has been held for ``quiet_ms`` (or ``max_wait_s`` passes).
+
+    Returns ``{"waited_ms": int, "timed_out": bool}``; returns at once when no probe is available
+    (non-Windows). A probe failure never blocks input."""
+    probe = probe or _windows_probe()
+    if probe is None:
+        return {"waited_ms": 0, "timed_out": False}
+    start = clock()
+    deadline = start + max_wait_s
+    quiet_since = start
+    while True:
+        try:
+            busy = probe()
+        except Exception:
+            return {"waited_ms": int((clock() - start) * 1000), "timed_out": False, "probe_error": True}
+        now = clock()
+        if busy:
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = now
+        if quiet_since is not None and (now - quiet_since) * 1000 >= quiet_ms:
+            return {"waited_ms": int((now - start) * 1000), "timed_out": False}
+        if now >= deadline:
+            return {"waited_ms": int((now - start) * 1000), "timed_out": True}
+        sleep(_POLL_S)
