@@ -119,7 +119,7 @@ def notify_focus_guard(hwnd: Optional[int]) -> bool:
             return False
         result = ctypes.c_size_t()
         ok = user32.SendMessageTimeoutW(guard, WM_KIBAR_DRIVE, ctypes.c_size_t(int(hwnd)), 0,
-                                        0x0002, 400, ctypes.byref(result))  # SMTO_ABORTIFHUNG
+                                        0x0002, 1500, ctypes.byref(result))  # SMTO_ABORTIFHUNG; 1.5 s: parallel agents queue behind each other's first hide
         return bool(ok)
     except Exception:
         return False

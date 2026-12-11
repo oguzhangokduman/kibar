@@ -50,6 +50,11 @@ SCENARIOS = {
         (20, "Bekle, izle", "Hermes'te kal, görev çubuğunu izle.\nAjan Claude'a tıklamaya devam ediyor."),
         (0, "BİTTİ", "Dur. Hermes'e gördüklerini yaz."),
     ],
+    "4": [
+        (6, "Hazırlan", "Hermes'te kal. Ajan birazdan Codex,\nClaude ve Antigravity'ye sırayla tıklayacak."),
+        (45, "İzle", "Hermes'te kal, görev çubuğunu izle.\nAçılırsa ya da turuncu görürsen not et.\nİstersen yazı yaz, normal çalış."),
+        (0, "BİTTİ", "Dur. Hermes'e gördüklerini yaz."),
+    ],
 }
 STEPS = SCENARIOS.get(SCENARIO, SCENARIOS["2"])
 
