@@ -68,7 +68,7 @@ SHELLMSG = u32.RegisterWindowMessageW("SHELLHOOK")
 # the user switches to it.
 WM_KIBAR_DRIVE = 0x8000 + 0x4B   # WM_APP + 0x4B
 SWEEP_TIMER = 1
-IDLE_S = 8.0
+IDLE_S = 30.0  # LLM turns between agent actions often take 10-20 s
 HIDDEN: dict[int, dict] = {}     # hwnd -> {"last": ts, "fg_ticks": n}
 STATE = os.path.join(os.path.dirname(LOG) if LOG else os.path.dirname(os.path.abspath(__file__)), "flash_guard_hidden.txt")
 
