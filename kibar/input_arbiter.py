@@ -20,6 +20,7 @@ import contextlib
 import json
 import os
 import sys
+import threading
 import time
 from typing import Any, Callable, Optional
 
@@ -125,7 +126,13 @@ def notify_focus_guard(hwnd: Optional[int]) -> bool:
         return False
 
 
-CLAIM_TTL_S = 45.0  # an agent step (think + act) takes 10-20 s; idle this long and the window is free again
+CLAIM_TTL_S = 45.0  # an agent step (think + act) takes 10-20 s; this long without input = the agent is done here
+
+# Inputs that may change what the window shows (navigate, switch tab, open a menu, move the page). Writing a value
+# into a field (type / set_value) leaves the page as it is, so agents filling one form in parallel do not disturb
+# each other.
+VIEW_CHANGING = frozenset({"click", "double_click", "right_click", "middle_click", "drag", "scroll", "key"})
+_state_lock = threading.Lock()
 
 
 def _claims_dir() -> str:
@@ -133,35 +140,111 @@ def _claims_dir() -> str:
     return os.path.join(base, "hermes", "cache", "computer_use_claims")
 
 
-def claim_window(hwnd: Optional[int], owner: str, *, ttl_s: float = CLAIM_TTL_S,
-                 clock: Callable[[], float] = time.time) -> Optional[dict[str, Any]]:
-    """Mark ``hwnd`` as driven by ``owner`` (one Hermes agent session) before an input action.
+def _load(path: str) -> dict[str, Any]:
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        with open(path, encoding="utf-8") as f:
+            rec = json.load(f)
+        if isinstance(rec, dict):
+            return rec
+    return {}
 
-    Returns None when the window is free or already ours (the claim is refreshed), else the other
-    claim ``{"owner", "idle_s"}``: another agent used this window within ``ttl_s``. One window shows
-    one view, so two agents clicking through it would overwrite each other's page silently. The
-    registry is a file per window so separate Hermes processes (gateway, CLI) see each other.
-    Any I/O failure returns None: this guard must never block input on its own malfunction."""
+
+@contextlib.contextmanager
+def _window_record(hwnd: int, write: bool):
+    """Shared per-window record ``{"epoch", "bump_by", "bump_t", "inputs": {session: t}}``, one file per window so
+    separate Hermes processes (gateway, CLI) see each other. Writes are serialised by a thread lock plus a lock
+    file (best effort: after 1 s the update goes ahead unlocked rather than stall input)."""
+    folder = _claims_dir()
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{int(hwnd)}.json")
+    lock_path, fd = path + ".lock", None
+    with _state_lock:
+        deadline = time.monotonic() + 1.0
+        while write and fd is None and time.monotonic() < deadline:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                with contextlib.suppress(OSError):
+                    if time.time() - os.path.getmtime(lock_path) > 5:  # left behind by a crashed holder
+                        os.remove(lock_path)
+                time.sleep(0.01)
+        try:
+            rec = _load(path)
+            yield rec
+            if write:
+                tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(rec, f)
+                os.replace(tmp, path)
+        finally:
+            if fd is not None:
+                os.close(fd)
+                with contextlib.suppress(OSError):
+                    os.remove(lock_path)
+
+
+def _others_active(rec: dict[str, Any], owner: str, now: float, ttl_s: float) -> dict[str, float]:
+    inputs = rec.get("inputs") if isinstance(rec.get("inputs"), dict) else {}
+    return {o: round(now - float(t), 1) for o, t in inputs.items()
+            if o != owner and isinstance(t, (int, float)) and 0 <= now - t < ttl_s}
+
+
+def window_on_capture(hwnd: Optional[int], owner: str, *, ttl_s: float = CLAIM_TTL_S,
+                      clock: Callable[[], float] = time.time) -> Optional[dict[str, Any]]:
+    """Called when ``owner`` captures ``hwnd``: ``{"epoch", "others": {session: idle_s}}``.
+
+    ``epoch`` is the window view this agent now knows; ``others`` are the other agents that gave this
+    window input within ``ttl_s`` (working here in parallel). None when unknown; never blocks."""
     if not hwnd or not owner:
         return None
     try:
-        folder = _claims_dir()
-        os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, f"{int(hwnd)}.json")
-        now = clock()
-        with contextlib.suppress(OSError, ValueError, TypeError):
-            with open(path, encoding="utf-8") as f:
-                held = json.load(f)
-            idle = now - float(held.get("t", 0))
-            if held.get("owner") not in (None, owner) and 0 <= idle < ttl_s:
-                return {"owner": str(held.get("owner")), "idle_s": round(idle, 1)}
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"owner": owner, "t": now}, f)
-        os.replace(tmp, path)
+        with _window_record(hwnd, write=False) as rec:
+            return {"epoch": int(rec.get("epoch", 0)), "others": _others_active(rec, owner, clock(), ttl_s)}
     except Exception:
         return None
-    return None
+
+
+def window_before_input(hwnd: Optional[int], owner: str, seen_epoch: Optional[int], *, ttl_s: float = CLAIM_TTL_S,
+                        clock: Callable[[], float] = time.time) -> Optional[dict[str, Any]]:
+    """``{"by", "ago_s"}`` when another agent may have changed this window's view since ``owner`` last saw it.
+
+    Agents may share a window as long as each acts on the view it actually saw: refused when a view-changing
+    input from another agent landed after ``owner``'s last capture (``seen_epoch``) or, with no capture of this
+    window yet, within ``ttl_s``. None otherwise, and on any I/O error (the guard never blocks on itself)."""
+    if not hwnd or not owner:
+        return None
+    try:
+        with _window_record(hwnd, write=False) as rec:
+            epoch, by = int(rec.get("epoch", 0)), rec.get("bump_by")
+            ago = clock() - float(rec.get("bump_t", 0) or 0)
+            if not by or by == owner:
+                return None
+            stale = epoch > seen_epoch if seen_epoch is not None else 0 <= ago < ttl_s
+            return {"by": str(by), "ago_s": round(ago, 1)} if stale else None
+    except Exception:
+        return None
+
+
+def window_after_input(hwnd: Optional[int], owner: str, action: str, seen_epoch: Optional[int], *,
+                       clock: Callable[[], float] = time.time) -> Optional[int]:
+    """Record ``owner``'s input; a view-changing one bumps the window epoch. Returns the epoch ``owner`` now
+    knows: its own change counts as seen when it was current before acting. ``seen_epoch`` on failure."""
+    if not hwnd or not owner:
+        return seen_epoch
+    try:
+        with _window_record(hwnd, write=True) as rec:
+            now = clock()
+            inputs = rec.get("inputs") if isinstance(rec.get("inputs"), dict) else {}
+            inputs = {o: t for o, t in inputs.items() if isinstance(t, (int, float)) and now - t < 3600}
+            inputs[owner] = now
+            rec["inputs"] = inputs
+            before = int(rec.get("epoch", 0))
+            after = before + 1 if action in VIEW_CHANGING else before
+            if after != before:
+                rec.update(epoch=after, bump_by=owner, bump_t=now)
+            return after if seen_epoch is None or seen_epoch >= before else seen_epoch
+    except Exception:
+        return seen_epoch
 
 
 OCCLUDED_BELOW = 0.02  # visible share under which a window counts as covered (Chromium stops painting it)
