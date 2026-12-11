@@ -125,6 +125,53 @@ def notify_focus_guard(hwnd: Optional[int]) -> bool:
         return False
 
 
+OCCLUDED_BELOW = 0.02  # visible share under which a window counts as covered (Chromium stops painting it)
+
+
+def window_visibility(hwnd: Optional[int], grid: int = 16) -> Optional[float]:
+    """Share (0..1) of ``hwnd``'s on-screen area that no other window covers (Windows only).
+
+    Samples a ``grid`` x ``grid`` lattice of points inside the window and asks the window
+    manager which top-level window owns each one. Click-through overlays (the agent cursors)
+    are not hit-testable, so they do not count as cover. Minimized = 0. None when unknown."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        h = wintypes.HWND(int(hwnd))
+        if not user32.IsWindow(h):
+            return None
+        if user32.IsIconic(h) or not user32.IsWindowVisible(h):
+            return 0.0
+        rect = wintypes.RECT()
+        if ctypes.windll.dwmapi.DwmGetWindowAttribute(h, 9, ctypes.byref(rect), ctypes.sizeof(rect)) != 0:
+            user32.GetWindowRect(h, ctypes.byref(rect))  # 9 = DWMWA_EXTENDED_FRAME_BOUNDS (no shadow)
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if width <= 0 or height <= 0:
+            return None
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        user32.MonitorFromPoint.restype = wintypes.HANDLE
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        seen = mine = 0
+        for i in range(grid):
+            for j in range(grid):
+                pt = wintypes.POINT(rect.left + int((i + 0.5) * width / grid), rect.top + int((j + 0.5) * height / grid))
+                if not user32.MonitorFromPoint(pt, 0):  # off every monitor: not a covering question
+                    continue
+                seen += 1
+                owner = user32.WindowFromPoint(pt)
+                if owner and user32.GetAncestor(owner, 2) == h.value:  # 2 = GA_ROOT
+                    mine += 1
+        return None if not seen else mine / seen
+    except Exception:
+        return None
+
+
 def wait_for_user_gap(*, quiet_ms: int = DEFAULT_QUIET_MS, max_wait_s: float = DEFAULT_MAX_WAIT_S,
                       probe: Optional[Probe] = None, clock: Callable[[], float] = time.monotonic,
                       sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
