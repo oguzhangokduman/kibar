@@ -247,6 +247,26 @@ def window_after_input(hwnd: Optional[int], owner: str, action: str, seen_epoch:
         return seen_epoch
 
 
+def _events_log() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "hermes", "logs", "computer_use_windows.log")
+
+
+def log_window_event(hwnd: Optional[int], text: str, owner: str = "") -> None:
+    """Append ``time | window title | session | text`` to the shared-window log. Never raises."""
+    with contextlib.suppress(Exception):
+        title = ""
+        if sys.platform == "win32" and hwnd:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(256)
+            ctypes.windll.user32.GetWindowTextW(int(hwnd), buf, 256)
+            title = buf.value
+        path = _events_log()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {title or hwnd} | {owner or '-'} | {text}\n")
+
+
 OCCLUDED_BELOW = 0.02  # visible share under which a window counts as covered (Chromium stops painting it)
 
 
