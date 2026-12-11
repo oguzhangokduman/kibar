@@ -125,6 +125,45 @@ def notify_focus_guard(hwnd: Optional[int]) -> bool:
         return False
 
 
+CLAIM_TTL_S = 45.0  # an agent step (think + act) takes 10-20 s; idle this long and the window is free again
+
+
+def _claims_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "hermes", "cache", "computer_use_claims")
+
+
+def claim_window(hwnd: Optional[int], owner: str, *, ttl_s: float = CLAIM_TTL_S,
+                 clock: Callable[[], float] = time.time) -> Optional[dict[str, Any]]:
+    """Mark ``hwnd`` as driven by ``owner`` (one Hermes agent session) before an input action.
+
+    Returns None when the window is free or already ours (the claim is refreshed), else the other
+    claim ``{"owner", "idle_s"}``: another agent used this window within ``ttl_s``. One window shows
+    one view, so two agents clicking through it would overwrite each other's page silently. The
+    registry is a file per window so separate Hermes processes (gateway, CLI) see each other.
+    Any I/O failure returns None: this guard must never block input on its own malfunction."""
+    if not hwnd or not owner:
+        return None
+    try:
+        folder = _claims_dir()
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{int(hwnd)}.json")
+        now = clock()
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            with open(path, encoding="utf-8") as f:
+                held = json.load(f)
+            idle = now - float(held.get("t", 0))
+            if held.get("owner") not in (None, owner) and 0 <= idle < ttl_s:
+                return {"owner": str(held.get("owner")), "idle_s": round(idle, 1)}
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"owner": owner, "t": now}, f)
+        os.replace(tmp, path)
+    except Exception:
+        return None
+    return None
+
+
 OCCLUDED_BELOW = 0.02  # visible share under which a window counts as covered (Chromium stops painting it)
 
 
