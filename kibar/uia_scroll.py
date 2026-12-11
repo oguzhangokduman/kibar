@@ -12,8 +12,10 @@ Needs ``comtypes`` (pure Python). Without it every function returns None and cal
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -29,16 +31,18 @@ _LARGE_DEC, _SMALL_DEC, _NO_AMOUNT, _LARGE_INC, _SMALL_INC = 0, 1, 2, 3, 4
 
 
 def _client():
-    """Per-thread IUIAutomation (COM objects are apartment-bound). None when unavailable."""
+    """IUIAutomation for the dedicated UIA thread. None when unavailable. Only call on ``_run``'s thread."""
     if getattr(_local, "failed", False):
         return None
     uia = getattr(_local, "uia", None)
     if uia is not None:
         return uia
     try:
+        # comtypes initialises COM on the importing thread at import time; host threads (gateway workers) may
+        # already be in another apartment (RPC_E_CHANGED_MODE). Everything UIA runs on our own fresh thread, MTA.
+        sys.coinit_flags = 0
         import comtypes
         import comtypes.client
-        comtypes.CoInitialize()
         comtypes.client.GetModule("UIAutomationCore.dll")
         from comtypes.gen import UIAutomationClient as U
         _local.U = U
@@ -50,8 +54,25 @@ def _client():
         return None
 
 
+_executor: Optional[ThreadPoolExecutor] = None
+_executor_lock = threading.Lock()
+
+
+def _run(fn, *args, timeout: float = 15.0):
+    """Run ``fn`` on the single dedicated UIA thread; None on timeout or error."""
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kibar-uia")
+    try:
+        return _executor.submit(fn, *args).result(timeout=timeout)
+    except Exception:
+        logger.debug("UIA call failed", exc_info=True)
+        return None
+
+
 def available() -> bool:
-    return _client() is not None
+    return bool(_run(lambda: _client() is not None))
 
 
 def _rect(el) -> tuple[int, int, int, int]:
@@ -65,6 +86,10 @@ def _all(root, cond):
 
 
 def scroll_into_view(hwnd: int, label: str, bounds: tuple[int, int, int, int]) -> Optional[tuple[int, int, int, int]]:
+    return _run(_scroll_into_view, hwnd, label, bounds)
+
+
+def _scroll_into_view(hwnd, label, bounds):
     """Scroll the element named ``label`` nearest to ``bounds`` (x, y, w, h) into view; return its new bounds."""
     uia = _client()
     if uia is None or not hwnd or not label:
@@ -94,6 +119,10 @@ def scroll_into_view(hwnd: int, label: str, bounds: tuple[int, int, int, int]) -
 
 
 def scroll(hwnd: int, direction: str, amount: int = 3, point: Optional[tuple[int, int]] = None) -> Optional[dict]:
+    return _run(_scroll, hwnd, direction, amount, point)
+
+
+def _scroll(hwnd, direction, amount, point):
     """Scroll the innermost UIA scroll container under ``point`` (screen coords), or the largest one in the window,
     ``amount`` small increments in ``direction``. Returns {"before": pct, "after": pct} or None."""
     uia = _client()
@@ -104,7 +133,9 @@ def scroll(hwnd: int, direction: str, amount: int = 3, point: Optional[tuple[int
         U = _local.U
         root = uia.ElementFromHandle(hwnd)
         conts = []
-        for el in _all(root, uia.CreatePropertyCondition(_SCROLL_AVAILABLE_PROPERTY, True)):
+        if point is not None:
+            conts = _containers_at(uia, U, hwnd, point, vertical)
+        for el in ([] if conts else _all(root, uia.CreatePropertyCondition(_SCROLL_AVAILABLE_PROPERTY, True))):
             pat = el.GetCurrentPattern(_SCROLL_PATTERN)
             if not pat:
                 continue
@@ -112,17 +143,21 @@ def scroll(hwnd: int, direction: str, amount: int = 3, point: Optional[tuple[int
             if not (sp.CurrentVerticallyScrollable if vertical else sp.CurrentHorizontallyScrollable):
                 continue
             x, y, w, h = _rect(el)
-            if point is not None and not (x <= point[0] < x + w and y <= point[1] < y + h):
+            # Chromium reports some scroll containers with degenerate 1x1 bounds: they cannot be located, so keep
+            # them as last-resort candidates (tried after real matches; one that does not move is skipped).
+            degenerate = w <= 1 or h <= 1
+            if point is not None and not degenerate and not (x <= point[0] < x + w and y <= point[1] < y + h):
                 continue
-            conts.append((w * h, sp))
+            conts.append((float("inf") if degenerate else w * h, sp))
         if not conts:
             return None
         # innermost container under the point first, else the biggest scrollable area (the page itself) first;
         # move on to the next candidate when one is already at its end and does not move.
-        conts.sort(key=lambda c: c[0], reverse=point is None)
+        if not (conts and conts[0][0] is None):  # ancestor walk results are already innermost-first
+            conts.sort(key=lambda c: c[0], reverse=point is None)
         step = _SMALL_INC if direction in ("down", "right") else _SMALL_DEC
         result = None
-        for _, sp in conts[:4]:
+        for size, sp in conts[:4]:
             read = (lambda: sp.CurrentVerticalScrollPercent) if vertical else (lambda: sp.CurrentHorizontalScrollPercent)
             before = read()
             for _ in range(max(1, min(50, int(amount)))):
@@ -131,10 +166,43 @@ def scroll(hwnd: int, direction: str, amount: int = 3, point: Optional[tuple[int
                 else:
                     sp.Scroll(step, _NO_AMOUNT)
             time.sleep(0.25)
-            result = {"before": round(before, 1), "after": round(read(), 1)}
+            result = {"before": round(before, 1), "after": round(read(), 1), "located": size != float("inf")}
             if result["after"] != result["before"]:
                 break
         return result
     except Exception:
         logger.debug("UIA scroll failed", exc_info=True)
         return None
+
+
+def _containers_at(uia, U, hwnd, point, vertical):
+    """Scrollable ancestors of the element at ``point`` (screen coords), innermost first, only when that element
+    belongs to ``hwnd``. Chromium often reports degenerate (1x1) bounds for scroll containers, so a bounds test
+    misses them; the ancestor chain does not."""
+    pt = U.tagPOINT(int(point[0]), int(point[1]))
+    try:
+        el = uia.ElementFromPoint(pt)
+    except Exception:
+        return []
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        user32 = ctypes.windll.user32
+        if user32.GetAncestor(user32.WindowFromPoint(wt.POINT(int(point[0]), int(point[1]))), 2) != hwnd:
+            return []
+    except Exception:
+        return []
+    walker, found = uia.ControlViewWalker, []
+    for _ in range(60):
+        if el is None:
+            break
+        try:
+            pat = el.GetCurrentPattern(_SCROLL_PATTERN)
+            if pat:
+                sp = pat.QueryInterface(U.IUIAutomationScrollPattern)
+                if sp.CurrentVerticallyScrollable if vertical else sp.CurrentHorizontallyScrollable:
+                    found.append((None, sp))
+            el = walker.GetParentElement(el)
+        except Exception:
+            break
+    return found
