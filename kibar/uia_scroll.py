@@ -123,57 +123,65 @@ def _scroll_into_view(hwnd, label, bounds):
 
 
 def scroll(hwnd: int, direction: str, amount: int = 3, point: Optional[tuple[int, int]] = None) -> Optional[dict]:
+    """Scroll ``amount`` wheel-ticks' worth (~100 px each) up/down in the window, in the column of ``point``.
+
+    Uses ScrollItemPattern.ScrollIntoView on an element that is off-screen in that direction. NOT ScrollPattern:
+    Chromium/Electron activates its window (steals the foreground) when ScrollPattern.Scroll/SetScrollPercent is
+    called, while ScrollIntoView leaves focus alone (measured). Returns {"shift_px": n, "located": True} or None.
+    """
     return _run(_scroll, hwnd, direction, amount, point)
 
 
-def _scroll(hwnd, direction, amount, point):
-    """Scroll the innermost UIA scroll container under ``point`` (screen coords), or the largest one in the window,
-    ``amount`` small increments in ``direction``. Returns {"before": pct, "after": pct} or None."""
-    uia = _client()
-    if uia is None or not hwnd or direction not in ("up", "down", "left", "right"):
+_OFFSCREEN_PROPERTY = 30022
+_TICK_PX = 100
+
+
+def _window_rect(hwnd):
+    import ctypes
+    import ctypes.wintypes as wt
+    rc = wt.RECT()
+    if not ctypes.windll.user32.GetWindowRect(int(hwnd), ctypes.byref(rc)):
         return None
-    vertical = direction in ("up", "down")
+    return rc.left, rc.top, rc.right, rc.bottom
+
+
+def _scroll(hwnd, direction, amount, point):
+    uia = _client()
+    if uia is None or not hwnd or direction not in ("up", "down"):
+        return None
+    wr = _window_rect(hwnd)
+    if wr is None:
+        return None
+    left, top, right, bottom = wr
+    cx = point[0] if point is not None else (left + right) // 2
+    ref_y = point[1] if point is not None else (top + bottom) // 2
     try:
         U = _local.U
         root = uia.ElementFromHandle(hwnd)
-        conts = []
-        if point is not None:
-            conts = _containers_at(uia, U, hwnd, point, vertical)
-        for el in ([] if conts else _all(root, uia.CreatePropertyCondition(_SCROLL_AVAILABLE_PROPERTY, True))):
-            pat = el.GetCurrentPattern(_SCROLL_PATTERN)
-            if not pat:
-                continue
-            sp = pat.QueryInterface(U.IUIAutomationScrollPattern)
-            if not (sp.CurrentVerticallyScrollable if vertical else sp.CurrentHorizontallyScrollable):
-                continue
+        cands = []
+        for el in _all(root, uia.CreatePropertyCondition(_OFFSCREEN_PROPERTY, True)):
             x, y, w, h = _rect(el)
-            # Chromium reports some scroll containers with degenerate 1x1 bounds: they cannot be located, so keep
-            # them as last-resort candidates (tried after real matches; one that does not move is skipped).
-            degenerate = w <= 1 or h <= 1
-            if point is not None and not degenerate and not (x <= point[0] < x + w and y <= point[1] < y + h):
+            if w <= 1 or h <= 1 or h > (bottom - top) // 2 or not (x <= cx < x + w):
                 continue
-            conts.append((float("inf") if degenerate else w * h, sp))
-        if not conts:
+            if (direction == "down" and y > ref_y) or (direction == "up" and y + h < ref_y):
+                cands.append((el, y, h))
+        if not cands:  # content not in the accessibility tree (lazy lists): guarded ScrollPattern fallback
+            return _pattern_scroll(uia, U, root, hwnd, direction, amount, point)
+        n = max(1, min(50, int(amount)))
+        if direction == "down":
+            edge = min(y for _, y, _ in cands)
+            goal = edge + (n - 1) * _TICK_PX
+            el, y0, _ = min(cands, key=lambda c: abs(c[1] - goal))
+        else:
+            edge = max(y + h for _, y, h in cands)
+            goal = edge - (n - 1) * _TICK_PX
+            el, y0, _ = min(cands, key=lambda c: abs(c[1] + c[2] - goal))
+        pat = el.GetCurrentPattern(_SCROLL_ITEM_PATTERN)
+        if not pat:
             return None
-        # innermost container under the point first, else the biggest scrollable area (the page itself) first;
-        # move on to the next candidate when one is already at its end and does not move.
-        if not (conts and conts[0][0] is None):  # ancestor walk results are already innermost-first
-            conts.sort(key=lambda c: c[0], reverse=point is None)
-        step = _SMALL_INC if direction in ("down", "right") else _SMALL_DEC
-        result = None
-        for size, sp in conts[:4]:
-            read = (lambda: sp.CurrentVerticalScrollPercent) if vertical else (lambda: sp.CurrentHorizontalScrollPercent)
-            before = read()
-            for _ in range(max(1, min(50, int(amount)))):
-                if vertical:
-                    sp.Scroll(_NO_AMOUNT, step)
-                else:
-                    sp.Scroll(step, _NO_AMOUNT)
-            time.sleep(0.25)
-            result = {"before": round(before, 1), "after": round(read(), 1), "located": size != float("inf")}
-            if result["after"] != result["before"]:
-                break
-        return result
+        pat.QueryInterface(U.IUIAutomationScrollItemPattern).ScrollIntoView()
+        time.sleep(0.3)
+        return {"shift_px": abs(y0 - _rect(el)[1]), "located": True}
     except Exception:
         logger.debug("UIA scroll failed", exc_info=True)
         return None
@@ -210,3 +218,90 @@ def _containers_at(uia, U, hwnd, point, vertical):
         except Exception:
             break
     return found
+
+
+_IDLE_BEFORE_PATTERN_S = 1.0
+_IDLE_WAIT_MAX_S = 6.0
+
+
+def _user_idle_s() -> float:
+    import ctypes
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+    li = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
+        return 0.0
+    return ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+def _watch_foreground(prev: int, target: int, done: "threading.Event", tail_s: float = 0.4) -> bool:
+    """Chromium activates its window when ScrollPattern is used; hand the foreground straight back."""
+    import ctypes
+    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    restored, end = False, None
+    while True:
+        if done.is_set() and end is None:
+            end = time.time() + tail_s
+        if end is not None and time.time() > end:
+            return restored
+        fg = u32.GetForegroundWindow()
+        if fg and prev and prev != target and u32.GetAncestor(fg, 2) == target:
+            a = u32.GetWindowThreadProcessId(fg, None)
+            b = k32.GetCurrentThreadId()
+            u32.AttachThreadInput(b, a, True)
+            u32.SetForegroundWindow(prev)
+            u32.AttachThreadInput(b, a, False)
+            restored = True
+        time.sleep(0.002)
+
+
+def _pattern_scroll(uia, U, root, hwnd, direction, amount, point):
+    """Fallback when the off-screen content is not exposed: UIA ScrollPattern, which makes Chromium take the
+    foreground. Only while the user has been idle for a moment, and the foreground is handed back at once."""
+    import ctypes
+    u32 = ctypes.windll.user32
+    deadline = time.time() + _IDLE_WAIT_MAX_S
+    while _user_idle_s() < _IDLE_BEFORE_PATTERN_S:
+        if time.time() > deadline:
+            return None  # user keeps working: do not risk their keystrokes landing in the target
+        time.sleep(0.1)
+    vertical = True
+    conts = _containers_at(uia, U, hwnd, point, vertical) if point is not None else []
+    if not conts:
+        for el in _all(root, uia.CreatePropertyCondition(_SCROLL_AVAILABLE_PROPERTY, True)):
+            pat = el.GetCurrentPattern(_SCROLL_PATTERN)
+            if not pat:
+                continue
+            sp = pat.QueryInterface(U.IUIAutomationScrollPattern)
+            if not sp.CurrentVerticallyScrollable:
+                continue
+            x, y, w, h = _rect(el)
+            degenerate = w <= 1 or h <= 1
+            if point is not None and not degenerate and not (x <= point[0] < x + w and y <= point[1] < y + h):
+                continue
+            conts.append((float("inf") if degenerate else w * h, sp))
+        conts.sort(key=lambda c: c[0], reverse=point is None)
+    prev = u32.GetForegroundWindow()
+    win = _window_rect(hwnd)
+    win_h = max(1, (win[3] - win[1]) if win else 1000)
+    for size, sp in conts[:4]:
+        before = sp.CurrentVerticalScrollPercent
+        view = sp.CurrentVerticalViewSize or 100.0
+        delta = max(1, min(50, int(amount))) * _TICK_PX * view / win_h
+        target = max(0.0, min(100.0, before + (delta if direction == "down" else -delta)))
+        if target == before:
+            continue
+        done, result = threading.Event(), {}
+        watcher = threading.Thread(target=lambda: result.update(r=_watch_foreground(prev, hwnd, done)), daemon=True)
+        watcher.start()  # watching BEFORE the call: hand the foreground back the moment Chromium takes it
+        try:
+            sp.SetScrollPercent(-1.0, target)  # one call: the activation happens once
+        finally:
+            done.set()
+            watcher.join(1.5)
+        after = sp.CurrentVerticalScrollPercent
+        if after != before:
+            return {"shift_px": None, "percent": (round(before, 1), round(after, 1)),
+                    "located": size is None or size != float("inf"), "focus_restored": bool(result.get("r"))}
+    return {"shift_px": 0, "located": True}
