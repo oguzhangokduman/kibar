@@ -41,6 +41,10 @@ def _client():
         # comtypes initialises COM on the importing thread at import time; host threads (gateway workers) may
         # already be in another apartment (RPC_E_CHANGED_MODE). Everything UIA runs on our own fresh thread, MTA.
         sys.coinit_flags = 0
+        # If comtypes was already imported elsewhere, its import-time init ran on THAT thread, not this one:
+        # initialise COM here explicitly (MTA). S_FALSE / RPC_E_CHANGED_MODE are harmless on a fresh thread.
+        import ctypes
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
         import comtypes
         import comtypes.client
         comtypes.client.GetModule("UIAutomationCore.dll")
@@ -49,7 +53,7 @@ def _client():
         _local.uia = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
         return _local.uia
     except Exception:
-        logger.debug("UIA client unavailable", exc_info=True)
+        logger.warning("computer_use: UIA background scroll unavailable", exc_info=True)
         _local.failed = True
         return None
 
