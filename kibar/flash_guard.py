@@ -69,6 +69,14 @@ SHELLMSG = u32.RegisterWindowMessageW("SHELLHOOK")
 WM_KIBAR_DRIVE = 0x8000 + 0x4B   # WM_APP + 0x4B
 SWEEP_TIMER = 1
 IDLE_S = 30.0  # LLM turns between agent actions often take 10-20 s
+# A window whose flash we swallowed while hidden still "wants attention": Chromium repeats the request
+# after the button comes back, which pops the auto-hide taskbar. Keep such buttons hidden until the user
+# switches to the window (that clears the request) or this long.
+PENDING_IDLE_S = 300.0
+# Flashes from a window we restored this recently are still the agent's doing (late Chromium repeats),
+# even if the agent process is momentarily gone (gateway restart).
+RECENT_S = 120.0
+RECENT: dict[int, float] = {}
 HIDDEN: dict[int, dict] = {}     # hwnd -> {"last": ts, "fg_ticks": n}
 STATE = os.path.join(os.path.dirname(LOG) if LOG else os.path.dirname(os.path.abspath(__file__)), "flash_guard_hidden.txt")
 
@@ -105,6 +113,10 @@ def restore(target: int, why: str):
     stop_flash(wt.HWND(target))
     try:
         _taskbar()(4, wt.HWND(target))  # AddTab
+        if why == "agent idle":
+            RECENT[target] = time.time()
+        else:
+            RECENT.pop(target, None)
         log(f"restored button ({why}): '{title(wt.HWND(target))}'")
     except Exception as e:
         log(f"restore failed: '{title(wt.HWND(target))}' {e!r}")
@@ -119,7 +131,7 @@ def sweep():
         e["fg_ticks"] = e["fg_ticks"] + 1 if h == fg else 0
         if e["fg_ticks"] >= 2:
             restore(h, "user switched to it")
-        elif now - e["last"] > IDLE_S:
+        elif now - e["last"] > (PENDING_IDLE_S if e.get("pending") else IDLE_S):
             restore(h, "agent idle")
 
 def restore_leftovers():
@@ -139,11 +151,13 @@ def wndproc(hwnd, msg, wp, lp):
     if msg == SHELLMSG and wp == HSHELL_FLASH and (lp or 0) in HIDDEN:
         stop_flash(wt.HWND(lp))  # button is gone: just stop it, never re-add here
         HIDDEN[lp]["last"] = time.time()
+        HIDDEN[lp]["pending"] = True
         log(f"silent flash (button hidden): '{title(wt.HWND(lp))}'")
         return 0
     if msg == SHELLMSG and wp == HSHELL_FLASH:
         target = wt.HWND(lp)
-        if agent_running() and lp != u32.GetForegroundWindow():
+        recent = time.time() - RECENT.get(lp, 0) < RECENT_S
+        if (recent or agent_running()) and lp != u32.GetForegroundWindow():
             stop_flash(target)
             # Stopping the flash leaves the taskbar's "needs attention" state behind (auto-hide
             # taskbar then stays up until the user clicks the app). Re-create the button shortly

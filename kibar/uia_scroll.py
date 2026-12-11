@@ -32,7 +32,7 @@ _LARGE_DEC, _SMALL_DEC, _NO_AMOUNT, _LARGE_INC, _SMALL_INC = 0, 1, 2, 3, 4
 
 def _client():
     """IUIAutomation for the dedicated UIA thread. None when unavailable. Only call on ``_run``'s thread."""
-    if getattr(_local, "failed", False):
+    if time.time() - getattr(_local, "failed_at", 0.0) < 60.0:  # retry later (e.g. comtypes installed meanwhile)
         return None
     uia = getattr(_local, "uia", None)
     if uia is not None:
@@ -54,7 +54,7 @@ def _client():
         return _local.uia
     except Exception:
         logger.warning("computer_use: UIA background scroll unavailable", exc_info=True)
-        _local.failed = True
+        _local.failed_at = time.time()
         return None
 
 
