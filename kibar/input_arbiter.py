@@ -98,6 +98,33 @@ def arbitrate(action: str = "") -> Optional[dict[str, Any]]:
                 f.write(json.dumps({"t": round(time.time(), 3), "action": action, **gap}) + "\n")
     return gap
 
+
+WM_KIBAR_DRIVE = 0x8000 + 0x4B  # WM_APP + 0x4B, handled by %LOCALAPPDATA%/hermes/scripts/flash_guard.py
+
+
+def notify_focus_guard(hwnd: Optional[int]) -> bool:
+    """Tell the flash_guard which window the agent is about to drive (Windows only).
+
+    The guard drops that window's taskbar button while the agent works on it, so a denied
+    self-activation (the app trying to come to the front after a background click) cannot pop the
+    auto-hide taskbar. Synchronous with a short timeout: the button must be gone *before* the input
+    lands. No-op (False) when the guard is not running; never raises."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        guard = user32.FindWindowW("FlashGuard", None)
+        if not guard:
+            return False
+        result = ctypes.c_size_t()
+        ok = user32.SendMessageTimeoutW(guard, WM_KIBAR_DRIVE, ctypes.c_size_t(int(hwnd)), 0,
+                                        0x0002, 400, ctypes.byref(result))  # SMTO_ABORTIFHUNG
+        return bool(ok)
+    except Exception:
+        return False
+
+
 def wait_for_user_gap(*, quiet_ms: int = DEFAULT_QUIET_MS, max_wait_s: float = DEFAULT_MAX_WAIT_S,
                       probe: Optional[Probe] = None, clock: Callable[[], float] = time.monotonic,
                       sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:

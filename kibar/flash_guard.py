@@ -59,7 +59,88 @@ WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.L
 u32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]; u32.DefWindowProcW.restype = ctypes.c_ssize_t
 SHELLMSG = u32.RegisterWindowMessageW("SHELLHOOK")
 
+# --- Pre-emptive hide -------------------------------------------------------------------------
+# A flash on a window that has no taskbar button cannot pop the auto-hide taskbar (measured: 0 px
+# movement vs. a ~1.1 s pop when the button exists, and clearing after the fact cannot beat the
+# shell's own animation). So computer_use tells us which window it is about to drive
+# (PostMessage WM_KIBAR_DRIVE, wParam = hwnd); we drop its button (pinned icons stay, only the
+# "running" underline goes) and put it back once the agent has left it alone for IDLE_S seconds or
+# the user switches to it.
+WM_KIBAR_DRIVE = 0x8000 + 0x4B   # WM_APP + 0x4B
+SWEEP_TIMER = 1
+IDLE_S = 8.0
+HIDDEN: dict[int, dict] = {}     # hwnd -> {"last": ts, "fg_ticks": n}
+STATE = os.path.join(os.path.dirname(LOG) if LOG else os.path.dirname(os.path.abspath(__file__)), "flash_guard_hidden.txt")
+
+def _save_hidden():
+    try:
+        with open(STATE, "w", encoding="utf-8") as f:
+            f.write("\n".join(str(h) for h in HIDDEN))
+    except OSError:
+        pass
+
+def drive(target: int):
+    if not target or not u32.IsWindow(wt.HWND(target)):
+        return
+    if target == (u32.GetForegroundWindow() or 0):
+        return  # the user is in it: a flash cannot happen and the underline must stay
+    entry = HIDDEN.get(target)
+    if entry is None:
+        try:
+            _taskbar()(5, wt.HWND(target))  # DeleteTab
+        except Exception as e:
+            log(f"hide failed: '{title(wt.HWND(target))}' {e!r}"); return
+        HIDDEN[target] = {"last": time.time(), "fg_ticks": 0}
+        _save_hidden()
+        time.sleep(0.15)  # let the shell drop the button before the caller's input lands
+        log(f"hid button: '{title(wt.HWND(target))}'")
+    else:
+        entry["last"] = time.time()
+
+def restore(target: int, why: str):
+    HIDDEN.pop(target, None)
+    _save_hidden()
+    if not u32.IsWindow(wt.HWND(target)):
+        return
+    stop_flash(wt.HWND(target))
+    try:
+        _taskbar()(4, wt.HWND(target))  # AddTab
+        log(f"restored button ({why}): '{title(wt.HWND(target))}'")
+    except Exception as e:
+        log(f"restore failed: '{title(wt.HWND(target))}' {e!r}")
+
+def sweep():
+    now = time.time(); fg = u32.GetForegroundWindow() or 0
+    for h, e in list(HIDDEN.items()):
+        if not u32.IsWindow(wt.HWND(h)):
+            HIDDEN.pop(h, None); _save_hidden(); continue
+        # Two consecutive foreground ticks = the user really switched to it (a foreground-mode
+        # agent action fronts it only for a moment and then restores the user's window).
+        e["fg_ticks"] = e["fg_ticks"] + 1 if h == fg else 0
+        if e["fg_ticks"] >= 2:
+            restore(h, "user switched to it")
+        elif now - e["last"] > IDLE_S:
+            restore(h, "agent idle")
+
+def restore_leftovers():
+    """Re-add buttons a previous guard hid but could not restore (killed, crashed, logoff)."""
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            ids = [int(x) for x in f.read().split() if x.strip().isdigit()]
+    except OSError:
+        return
+    for h in ids:
+        restore(h, "left over from previous run")
+
 def wndproc(hwnd, msg, wp, lp):
+    if msg == WM_KIBAR_DRIVE:
+        drive(int(wp or 0))
+        return 0
+    if msg == SHELLMSG and wp == HSHELL_FLASH and (lp or 0) in HIDDEN:
+        stop_flash(wt.HWND(lp))  # button is gone: just stop it, never re-add here
+        HIDDEN[lp]["last"] = time.time()
+        log(f"silent flash (button hidden): '{title(wt.HWND(lp))}'")
+        return 0
     if msg == SHELLMSG and wp == HSHELL_FLASH:
         target = wt.HWND(lp)
         if agent_running() and lp != u32.GetForegroundWindow():
@@ -71,8 +152,13 @@ def wndproc(hwnd, msg, wp, lp):
             log(f"stopped flash: '{title(target)}'")
         else:
             log(f"passed flash: '{title(target)}'")
+    elif msg == 0x0113 and wp == SWEEP_TIMER:
+        sweep()
+        return 0
     elif msg == 0x0113:  # WM_TIMER: wp = target hwnd id
-        u32.KillTimer(hwnd, wp); clear_attention(wt.HWND(wp))
+        u32.KillTimer(hwnd, wp)
+        if wp not in HIDDEN:
+            clear_attention(wt.HWND(wp))
         return 0
     return u32.DefWindowProcW(hwnd, msg, wp, lp)
 
@@ -129,10 +215,18 @@ def main():
     hwnd = u32.CreateWindowExW(0, "FlashGuard", "FlashGuard", 0, 0, 0, 0, 0, None, None, wc.hInstance, None)
     if not u32.RegisterShellHookWindow(hwnd):
         log("RegisterShellHookWindow failed"); return
+    # Let a medium-IL computer_use process post WM_KIBAR_DRIVE even if this guard is elevated.
+    u32.ChangeWindowMessageFilterEx(hwnd, WM_KIBAR_DRIVE, 1, None)
+    restore_leftovers()
+    u32.SetTimer(hwnd, SWEEP_TIMER, 500, None)
     log("started")
     msg = wt.MSG()
-    while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        u32.TranslateMessage(ctypes.byref(msg)); u32.DispatchMessageW(ctypes.byref(msg))
+    try:
+        while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u32.TranslateMessage(ctypes.byref(msg)); u32.DispatchMessageW(ctypes.byref(msg))
+    finally:
+        for h in list(HIDDEN):
+            restore(h, "guard exiting")
 
 if __name__ == "__main__":
     main()
