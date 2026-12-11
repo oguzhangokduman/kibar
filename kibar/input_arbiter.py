@@ -17,6 +17,8 @@ set ``enabled``, ``quiet_ms`` and ``max_wait_s``. Default: enabled on Windows on
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import sys
 import time
 from typing import Any, Callable, Optional
@@ -64,6 +66,8 @@ def settings(cfg: Optional[dict] = None) -> dict[str, Any]:
             out["quiet_ms"] = max(0, int(raw.get("quiet_ms", out["quiet_ms"])))
         with contextlib.suppress(TypeError, ValueError):
             out["max_wait_s"] = max(0.0, float(raw.get("max_wait_s", out["max_wait_s"])))
+        if isinstance(raw.get("log"), str) and raw["log"].strip():
+            out["log"] = os.path.expandvars(os.path.expanduser(raw["log"].strip()))
     return out
 
 
@@ -78,12 +82,21 @@ def cached_settings(ttl_s: float = 10.0, clock: Callable[[], float] = time.monot
     return _CACHE["value"]
 
 
-def arbitrate() -> Optional[dict[str, Any]]:
-    """Run the configured wait before an input action; None when the arbiter is off."""
+def arbitrate(action: str = "") -> Optional[dict[str, Any]]:
+    """Run the configured wait before an input action; None when the arbiter is off.
+
+    With ``input_arbiter.log`` set, each decision is appended as one JSON line
+    (``t`` = wall-clock time the action was released, plus action and wait) so a test can line
+    agent input up against the user's own input timeline."""
     cfg = cached_settings()
     if not cfg["enabled"]:
         return None
-    return wait_for_user_gap(quiet_ms=cfg["quiet_ms"], max_wait_s=cfg["max_wait_s"])
+    gap = wait_for_user_gap(quiet_ms=cfg["quiet_ms"], max_wait_s=cfg["max_wait_s"])
+    if cfg.get("log"):
+        with contextlib.suppress(OSError):
+            with open(cfg["log"], "a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": round(time.time(), 3), "action": action, **gap}) + "\n")
+    return gap
 
 def wait_for_user_gap(*, quiet_ms: int = DEFAULT_QUIET_MS, max_wait_s: float = DEFAULT_MAX_WAIT_S,
                       probe: Optional[Probe] = None, clock: Callable[[], float] = time.monotonic,
