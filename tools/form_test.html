@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kibar form testi</title>
+<style>
+  body { font: 15px "Segoe UI", sans-serif; margin: 16px; background: #f7f7f5; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  .grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  fieldset { border: 1px solid #bbb; border-radius: 8px; background: #fff; padding: 8px 12px; }
+  legend { font-weight: 600; padding: 0 4px; }
+  label { display: grid; grid-template-columns: 130px 1fr; align-items: center; margin: 4px 0; }
+  input { font: inherit; padding: 4px 6px; border: 1px solid #aaa; border-radius: 4px; }
+  input.filled { background: #e8f6e8; border-color: #4a4; }
+  button { font: inherit; padding: 6px 16px; margin-top: 10px; }
+  #sonuc { display: block; margin-top: 8px; font-weight: 600; }
+  textarea { width: 100%; height: 150px; font: 12px Consolas, monospace; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>Kibar · üç ajanlı form testi</h1>
+<div class="grid">
+  <fieldset><legend>Ajan 1 · Müşteri</legend>
+    <label>Ad soyad <input aria-label="Ad soyad" data-agent="1"></label>
+    <label>Telefon <input aria-label="Telefon" data-agent="1"></label>
+    <label>E-posta <input aria-label="E-posta" data-agent="1"></label>
+    <label>Not <input aria-label="Müşteri notu" data-agent="1"></label>
+  </fieldset>
+  <fieldset><legend>Ajan 2 · Adres</legend>
+    <label>İl <input aria-label="İl" data-agent="2"></label>
+    <label>İlçe <input aria-label="İlçe" data-agent="2"></label>
+    <label>Sokak <input aria-label="Sokak" data-agent="2"></label>
+    <label>Posta kodu <input aria-label="Posta kodu" data-agent="2"></label>
+  </fieldset>
+  <fieldset><legend>Ajan 3 · Sipariş</legend>
+    <label>Ürün <input aria-label="Ürün" data-agent="3"></label>
+    <label>Adet <input aria-label="Adet" data-agent="3"></label>
+    <label>Fiyat <input aria-label="Fiyat" data-agent="3"></label>
+    <label>Teslim tarihi <input aria-label="Teslim tarihi" data-agent="3"></label>
+  </fieldset>
+</div>
+<button aria-label="Kaydet" id="kaydet">Kaydet</button>
+<output id="sonuc" aria-label="Sonuç">Henüz kaydedilmedi</output>
+<textarea id="log" aria-label="Olay kaydı" readonly></textarea>
+<script>
+  const inputs = [...document.querySelectorAll("input")];
+  const last = new Map(inputs.map(i => [i, i.value]));
+  const log = document.getElementById("log");
+  const stamp = () => (performance.timeOrigin + performance.now()) / 1000;
+  function note(el, how) {
+    if (last.get(el) === el.value) return;
+    last.set(el, el.value);
+    el.classList.toggle("filled", el.value !== "");
+    log.value += `${stamp().toFixed(3)} ajan${el.dataset.agent} ${el.getAttribute("aria-label")} (${how})\n`;
+  }
+  inputs.forEach(el => el.addEventListener("input", () => note(el, "input")));
+  setInterval(() => inputs.forEach(el => note(el, "poll")), 20);  // UIA value writes may skip the input event
+  document.getElementById("kaydet").addEventListener("click", () => {
+    const filled = inputs.filter(i => i.value.trim()).length;
+    document.getElementById("sonuc").value = `Kaydedildi: ${filled}/${inputs.length} alan dolu`;
+    log.value += `${stamp().toFixed(3)} kaydet ${filled}/${inputs.length}\n`;
+  });
+</script>
+</body>
+</html>
