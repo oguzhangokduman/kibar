@@ -204,31 +204,38 @@ def window_on_capture(hwnd: Optional[int], owner: str, *, ttl_s: float = CLAIM_T
         return None
 
 
-def window_before_input(hwnd: Optional[int], owner: str, seen_epoch: Optional[int], *, ttl_s: float = CLAIM_TTL_S,
-                        clock: Callable[[], float] = time.time) -> Optional[dict[str, Any]]:
+def window_before_input(hwnd: Optional[int], owner: str, seen_epoch: Optional[int], action: str = "", *,
+                        ttl_s: float = CLAIM_TTL_S, clock: Callable[[], float] = time.time) -> Optional[dict[str, Any]]:
     """``{"by", "ago_s"}`` when another agent may have changed this window's view since ``owner`` last saw it.
 
     Agents may share a window as long as each acts on the view it actually saw: refused when a view-changing
     input from another agent landed after ``owner``'s last capture (``seen_epoch``) or, with no capture of this
-    window yet, within ``ttl_s``. None otherwise, and on any I/O error (the guard never blocks on itself)."""
+    window yet, within ``ttl_s``. When allowed and ``action`` may change the view, the epoch is bumped in the
+    same locked step, so agents that captured together and click in the same instant cannot both pass.
+    None otherwise, and on any I/O error (the guard never blocks on itself)."""
     if not hwnd or not owner:
         return None
     try:
-        with _window_record(hwnd, write=False) as rec:
+        with _window_record(hwnd, write=action in VIEW_CHANGING) as rec:
+            now = clock()
             epoch, by = int(rec.get("epoch", 0)), rec.get("bump_by")
-            ago = clock() - float(rec.get("bump_t", 0) or 0)
-            if not by or by == owner:
-                return None
-            stale = epoch > seen_epoch if seen_epoch is not None else 0 <= ago < ttl_s
-            return {"by": str(by), "ago_s": round(ago, 1)} if stale else None
+            ago = now - float(rec.get("bump_t", 0) or 0)
+            if by and by != owner:
+                stale = epoch > seen_epoch if seen_epoch is not None else 0 <= ago < ttl_s
+                if stale:
+                    return {"by": str(by), "ago_s": round(ago, 1)}
+            if action in VIEW_CHANGING:
+                rec.update(epoch=epoch + 1, bump_by=owner, bump_t=now)
+            return None
     except Exception:
         return None
 
 
 def window_after_input(hwnd: Optional[int], owner: str, action: str, seen_epoch: Optional[int], *,
                        clock: Callable[[], float] = time.time) -> Optional[int]:
-    """Record ``owner``'s input; a view-changing one bumps the window epoch. Returns the epoch ``owner`` now
-    knows: its own change counts as seen when it was current before acting. ``seen_epoch`` on failure."""
+    """Record ``owner``'s input time (view-changing inputs already bumped the epoch in ``window_before_input``).
+    Returns the epoch ``owner`` now knows: its own change counts as seen when nobody else changed the view in
+    between. ``seen_epoch`` on failure."""
     if not hwnd or not owner:
         return seen_epoch
     try:
@@ -238,11 +245,11 @@ def window_after_input(hwnd: Optional[int], owner: str, action: str, seen_epoch:
             inputs = {o: t for o, t in inputs.items() if isinstance(t, (int, float)) and now - t < 3600}
             inputs[owner] = now
             rec["inputs"] = inputs
-            before = int(rec.get("epoch", 0))
-            after = before + 1 if action in VIEW_CHANGING else before
-            if after != before:
-                rec.update(epoch=after, bump_by=owner, bump_t=now)
-            return after if seen_epoch is None or seen_epoch >= before else seen_epoch
+            epoch = int(rec.get("epoch", 0))
+            if (action in VIEW_CHANGING and rec.get("bump_by") == owner
+                    and seen_epoch is not None and seen_epoch >= epoch - 1):
+                return epoch
+            return seen_epoch
     except Exception:
         return seen_epoch
 
