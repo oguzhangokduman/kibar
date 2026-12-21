@@ -12,6 +12,10 @@
 
 ![Archive button with and without target revalidation](docs/media/Kibar-WinForms-demo.gif)
 
+### What happened with a real Windows driver?
+
+In a [small WinForms comparison with cua-driver 0.52.0](docs/windows-uia-comparison.md), a script changed the selected item from A to B after the decision to click. Both direct clicks acted on B. With a driver-supplied selection check, Kibar skipped both changed selections. When A stayed selected, all four clicks reached A. This tests the wait-and-recheck pattern on one setup, not a guarantee against every race.
+
 ### Try it without controlling your desktop
 
 From a source checkout, run `py -3 -m tools.demo_guarded_click`. No install or driver is required. This terminal simulation uses a fake clock and synthetic input with the real click guard.
