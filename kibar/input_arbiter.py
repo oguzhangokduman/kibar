@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sys
 import threading
@@ -33,15 +34,16 @@ _POLL_S = 0.015
 Probe = Callable[[], bool]
 
 
-def _windows_probe() -> Optional[Probe]:
+def _windows_probe(*, ignore_media_keys: bool = False) -> Optional[Probe]:
     if sys.platform != "win32":
         return None
     import ctypes
 
     user32 = ctypes.windll.user32
     user32.GetAsyncKeyState.restype = ctypes.c_short
-    # Mouse buttons + every virtual key except reserved/undefined codes.
-    keys = [vk for vk in range(0x01, 0xFF) if vk not in (0x07, 0x0A, 0x0B, 0x5E)]
+    # Optional volume/playback exclusion; keep browser, launch and typing keys.
+    keys = [vk for vk in range(0x01, 0xFF) if vk not in (0x07, 0x0A, 0x0B, 0x5E)
+            and not (ignore_media_keys and 0xAD <= vk <= 0xB3)]
 
     def probe() -> bool:
         return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in keys)
@@ -61,12 +63,15 @@ def settings(cfg: Optional[dict] = None) -> dict[str, Any]:
     if isinstance(raw, bool):
         out["enabled"] = out["enabled"] and raw
     elif isinstance(raw, dict):
+        out["ignore_media_keys"] = raw.get("ignore_media_keys") is True
         if "enabled" in raw:
             out["enabled"] = bool(raw["enabled"])
         with contextlib.suppress(TypeError, ValueError):
             out["quiet_ms"] = max(0, int(raw.get("quiet_ms", out["quiet_ms"])))
-        with contextlib.suppress(TypeError, ValueError):
-            out["max_wait_s"] = max(0.0, float(raw.get("max_wait_s", out["max_wait_s"])))
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
+            limit = float(raw.get("max_wait_s", out["max_wait_s"]))
+            if math.isfinite(limit):
+                out["max_wait_s"] = max(0.0, limit)
         if isinstance(raw.get("log"), str) and raw["log"].strip():
             out["log"] = os.path.expandvars(os.path.expanduser(raw["log"].strip()))
     return out
@@ -92,12 +97,29 @@ def arbitrate(action: str = "") -> Optional[dict[str, Any]]:
     cfg = cached_settings()
     if not cfg["enabled"]:
         return None
-    gap = wait_for_user_gap(quiet_ms=cfg["quiet_ms"], max_wait_s=cfg["max_wait_s"])
+    gap = wait_for_user_gap(quiet_ms=cfg["quiet_ms"], max_wait_s=cfg["max_wait_s"],
+                            ignore_media_keys=cfg.get("ignore_media_keys") is True)
     if cfg.get("log"):
         with contextlib.suppress(OSError):
             with open(cfg["log"], "a", encoding="utf-8") as f:
                 f.write(json.dumps({"t": round(time.time(), 3), "action": action, **gap}) + "\n")
     return gap
+
+
+def guarded_click(*, revalidate: Callable[[], bool], fence: Callable[[], Optional[bool]],
+                  click: Callable[[], Any]) -> bool:
+    """Dispatch one background click only after an observed gap and fresh checks.
+
+    Bind all callbacks to the same target. The lease fence must raise or return
+    False on refusal. Exceptions propagate. True means dispatched, not delivered.
+    """
+    gap = arbitrate("click")
+    if gap is None or gap.get("timed_out") is not False or gap.get("probe_error"):
+        return False
+    if not revalidate() or fence() is False:
+        return False
+    click()
+    return True
 
 
 WM_KIBAR_DRIVE = 0x8000 + 0x4B  # WM_APP + 0x4B, handled by %LOCALAPPDATA%/hermes/scripts/flash_guard.py
@@ -323,14 +345,18 @@ def window_visibility(hwnd: Optional[int], grid: int = 16) -> Optional[float]:
 
 def wait_for_user_gap(*, quiet_ms: int = DEFAULT_QUIET_MS, max_wait_s: float = DEFAULT_MAX_WAIT_S,
                       probe: Optional[Probe] = None, clock: Callable[[], float] = time.monotonic,
-                      sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+                      sleep: Callable[[float], None] = time.sleep,
+                      ignore_media_keys: bool = False) -> dict[str, Any]:
     """Block until no button/key has been held for ``quiet_ms`` (or ``max_wait_s`` passes).
 
     Returns ``{"waited_ms": int, "timed_out": bool}``; returns at once when no probe is available
     (non-Windows). A probe failure never blocks input."""
-    probe = probe or _windows_probe()
+    if not math.isfinite(max_wait_s):
+        raise ValueError("max_wait_s must be finite")
     if probe is None:
-        return {"waited_ms": 0, "timed_out": False}
+        probe = _windows_probe(ignore_media_keys=True) if ignore_media_keys else _windows_probe()
+    if probe is None:
+        return {"waited_ms": 0, "timed_out": False, "probe_error": True}
     start = clock()
     deadline = start + max_wait_s
     quiet_since = start
@@ -344,7 +370,8 @@ def wait_for_user_gap(*, quiet_ms: int = DEFAULT_QUIET_MS, max_wait_s: float = D
             quiet_since = None
         elif quiet_since is None:
             quiet_since = now
-        if quiet_since is not None and (now - quiet_since) * 1000 >= quiet_ms:
+        if (quiet_since is not None and (now - quiet_since) * 1000 >= quiet_ms
+                and (now <= deadline or (max_wait_s == 0 and quiet_ms == 0))):
             return {"waited_ms": int((now - start) * 1000), "timed_out": False}
         if now >= deadline:
             return {"waited_ms": int((now - start) * 1000), "timed_out": True}
