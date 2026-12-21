@@ -120,6 +120,10 @@ Do not gate the release of a held key or button with this helper.
 - If an app flashes on its own, for example when its own task finishes, and the agent is not driving it, the taskbar still shows that flash. This is intended.
 - Planned: semantic-first routing (UI Automation before synthetic input), and an optional hidden desktop for long tasks.
 
+## Contributing
+
+[Run the tests and report a reproducible issue](CONTRIBUTING.md) · [Report a security concern](SECURITY.md)
+
 ## License
 
 MIT
